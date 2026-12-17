@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 AI Gesture Controller</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; text-align: center; margin: 0; padding: 16px; }
+    video { width: 100%; max-width: 420px; border-radius: 12px; transform: scaleX(-1); border: 2px solid #38bdf8; }
+    button { background: #0284c7; color: #fff; border: none; padding: 12px 24px; border-radius: 8px; font-size: 16px; cursor: pointer; margin: 12px 0; }
+    .stats { font-size: 18px; margin-top: 8px; color: #38bdf8; }
+  </style>
+</head>
+<body>
+  <h2>ESP32 AI Gesture Controller</h2>
+  <button id="connectBtn">Connect ESP32 via BLE</button>
+  <div class="stats" id="status">Status: Disconnected</div>
+  <video id="video" playsinline></video>
+  <div class="stats" id="telemetry">Angle: 90° | LED: 0%</div>
+
+  <script>
+    const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+    const CHAR_UUID    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+
+    let bleChar = null;
+    let lastSent = 0;
+
+    document.getElementById("connectBtn").addEventListener("click", async () => {
+      try {
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "ESP32_Gesture_Control" }],
+          optionalServices: [SERVICE_UUID]
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        bleChar = await service.getCharacteristic(CHAR_UUID);
+        document.getElementById("status").textContent = "Status: Connected (AI Vision Mode)";
+      } catch (err) {
+        document.getElementById("status").textContent = "BLE Error: " + err.message;
+      }
+    });
+
+    async function sendPacket(angle, brightness) {
+      const now = Date.now();
+      if (!bleChar || now - lastSent < 50) return; // 20 Hz throttle
+      lastSent = now;
+      const packet = `<${angle},${brightness}>`;
+      try {
+        await bleChar.writeValueWithoutResponse(new TextEncoder().encode(packet));
+      } catch (e) {}
+    }
+
+    const videoEl = document.getElementById("video");
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 0, minDetectionConfidence: 0.7, minTrackingConfidence: 0.7 });
+
+    hands.onResults((results) => {
+      if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) return;
+      const lm = results.multiHandLandmarks[0];
+
+      // Hand X position (wrist landmark 0) -> Servo Angle (0-180)
+      const angle = Math.min(180, Math.max(0, Math.round((1 - lm[0].x) * 180)));
+
+      // Pinch distance between thumb tip (4) and index tip (8) -> LED PWM (0-255)
+      const dx = lm[4].x - lm[8].x;
+      const dy = lm[4].y - lm[8].y;
+      const dist = Math.hypot(dx, dy);
+      const brightness = Math.min(255, Math.max(0, Math.round(((dist - 0.03) / 0.22) * 255)));
+
+      document.getElementById("telemetry").textContent = `Angle: ${angle}° | LED: ${Math.round((brightness / 255) * 100)}%`;
+      sendPacket(angle, brightness);
+    });
+
+    const camera = new Camera(videoEl, {
+      onFrame: async () => { await hands.send({ image: videoEl }); },
+      width: 640,
+      height: 480
+    });
+    camera.start();
+  </script>
+</body>
+</html>
